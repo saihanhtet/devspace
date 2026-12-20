@@ -15,7 +15,13 @@ The first build compiles about 800 crates and takes a while. Later builds only r
 | ⌘O | Open folder |
 | ⌘S | Save |
 | ⌘W | Close tab |
+| ⌘, | Settings (theme, font size, auto-update) |
+| ⌘K ⌘T | Next theme |
+| ⌘B | Toggle sidebar |
+| ⌘= / ⌘- / ⌘0 | Font bigger / smaller / reset |
 | ⌘Q | Quit |
+
+Settings are saved to `~/Library/Application Support/devspace/settings.json`.
 
 ## Auto-update
 
@@ -23,10 +29,12 @@ Installed builds check GitHub Releases at launch, after the Mac wakes, and every
 
 ### One-time setup
 
-1. Make a signing key (no password, so CI can use it):
+1. Make a signing key (Ed25519 with `-E`: minisign 2 defaults to SLH-DSA, which the app's
+   verifier does not read; no password, so CI can use it). Already done for this repo:
+   `devspace.pub` is committed and the secret lives in `~/.minisign/devspace.key`.
    ```sh
    brew install minisign
-   minisign -G -W -p devspace.pub -s ~/.minisign/devspace.key
+   minisign -G -E -W -p devspace.pub -s ~/.minisign/devspace.key
    ```
 2. Give the key to the release workflow:
    ```sh

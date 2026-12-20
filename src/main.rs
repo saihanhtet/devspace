@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 mod files;
 mod hud;
+mod settings;
 mod update;
 mod workspace;
 
@@ -10,14 +11,41 @@ use std::path::PathBuf;
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry, TitleBar};
 use gpui_kit::*;
 
+use crate::settings::Settings;
 use crate::workspace::Workspace;
 
-actions!(devspace, [OpenFolder, Save, CloseTab, Quit]);
+actions!(
+    devspace,
+    [
+        OpenFolder,
+        Save,
+        CloseTab,
+        Quit,
+        OpenSettings,
+        NextTheme,
+        ToggleSidebar,
+        FontBigger,
+        FontSmaller,
+        FontReset,
+    ]
+);
 
-/// Holo HUD (default): blue-black chrome, ice-cyan linework, amber for warnings.
-/// Neon Night ships too, for a theme switcher later.
-const THEME: &str = "Holo HUD";
+/// Every shortcut, in the order the Settings page lists them.
+pub const SHORTCUTS: [(&str, &str); 10] = [
+    ("⌘O", "Open folder"),
+    ("⌘S", "Save"),
+    ("⌘W", "Close tab"),
+    ("⌘,", "Settings"),
+    ("⌘K ⌘T", "Next theme"),
+    ("⌘B", "Toggle sidebar"),
+    ("⌘=", "Bigger font"),
+    ("⌘-", "Smaller font"),
+    ("⌘0", "Reset font"),
+    ("⌘Q", "Quit"),
+];
 
+/// Loads the bundled themes (Holo HUD is the default, Neon Night the alternate), then the
+/// user's settings on top.
 fn apply_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     let registry = ThemeRegistry::global_mut(cx);
@@ -26,9 +54,9 @@ fn apply_theme(cx: &mut App) {
             eprintln!("devspace: theme did not load: {err:#}");
         }
     }
-    if let Some(config) = ThemeRegistry::global(cx).themes().get(THEME).cloned() {
-        Theme::update(cx, |theme| theme.apply_config(&config));
-    }
+    let settings = Settings::load();
+    settings.apply(cx);
+    cx.set_global(settings);
 }
 
 fn main() {
@@ -43,21 +71,31 @@ fn main() {
         _ => (target, None),
     };
 
-    update::start();
-
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             apply_theme(cx);
+            update::start();
 
             cx.bind_keys([
                 KeyBinding::new("cmd-o", OpenFolder, None),
                 KeyBinding::new("cmd-s", Save, None),
                 KeyBinding::new("cmd-w", CloseTab, None),
                 KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
+                KeyBinding::new("cmd-k cmd-t", NextTheme, None),
+                KeyBinding::new("cmd-b", ToggleSidebar, None),
+                KeyBinding::new("cmd-=", FontBigger, None),
+                KeyBinding::new("cmd--", FontSmaller, None),
+                KeyBinding::new("cmd-0", FontReset, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &NextTheme, cx| Settings::update(cx, |s| s.theme = s.next_theme()));
+            cx.on_action(|_: &ToggleSidebar, cx| Settings::update(cx, |s| s.show_sidebar = !s.show_sidebar));
+            cx.on_action(|_: &FontBigger, cx| Settings::update(cx, |s| s.font_size += 1.0));
+            cx.on_action(|_: &FontSmaller, cx| Settings::update(cx, |s| s.font_size -= 1.0));
+            cx.on_action(|_: &FontReset, cx| Settings::update(cx, |s| s.font_size = Settings::default_font_size()));
 
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx));

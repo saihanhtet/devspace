@@ -15,6 +15,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -30,6 +31,18 @@ const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 const TICK: Duration = Duration::from_secs(60);
 const APP_NAME: &str = "Devspace.app";
 
+/// The Settings switch. Checks are skipped while it is off.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether this build can update itself at all (signed release build, running from a bundle).
+pub fn available() -> bool {
+    PUBLIC_KEY.is_some() && running_bundle().is_some()
+}
+
 pub fn start() {
     let Some(key) = PUBLIC_KEY else { return };
     let Some(bundle) = running_bundle() else { return };
@@ -39,7 +52,7 @@ pub fn start() {
         let mut last_check: Option<SystemTime> = None;
         loop {
             let due = last_check.is_none_or(|t| t.elapsed().is_ok_and(|e| e >= CHECK_EVERY));
-            if due {
+            if due && ENABLED.load(Ordering::Relaxed) {
                 last_check = Some(SystemTime::now());
                 match check_and_install(key, &asset, &bundle) {
                     Ok(Some(version)) => {
@@ -173,4 +186,22 @@ fn install(archive: &Path, bundle: &Path, version: &semver::Version) -> Result<(
     _ = fs::remove_dir_all(&staging);
     _ = fs::remove_dir_all(&old);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    /// A real signature from the release key verifies, and tampered data does not.
+    /// Run with `DEVSPACE_TEST_FILE=<file signed with minisign -S> cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a file signed with the release key"]
+    fn verifies_release_signature() {
+        let key = include_str!("../devspace.pub").lines().last().unwrap();
+        let file = std::env::var("DEVSPACE_TEST_FILE").unwrap();
+        let data = std::fs::read(&file).unwrap();
+        let signature = std::fs::read_to_string(format!("{file}.minisig")).unwrap();
+        super::verify(key, &data, &signature).unwrap();
+        let mut tampered = data.clone();
+        tampered.push(0);
+        assert!(super::verify(key, &tampered, &signature).is_err());
+    }
 }

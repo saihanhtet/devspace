@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::{
     ActiveTheme, Sizable, TitleBar,
+    switch::Switch,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, InputEvent, Position, TabSize},
@@ -19,7 +20,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::{CloseTab, OpenFolder, Save, files, hud};
+use crate::settings::{self, Settings};
+use crate::{CloseTab, OpenFolder, OpenSettings, SHORTCUTS, Save, files, hud};
 
 struct OpenFile {
     path: PathBuf,
@@ -34,8 +36,10 @@ pub struct Workspace {
     files: Vec<OpenFile>,
     active: Option<usize>,
     branch: Option<String>,
+    show_settings: bool,
     focus: FocusHandle,
     _scan: Task<()>,
+    _settings: Subscription,
 }
 
 impl Workspace {
@@ -48,8 +52,10 @@ impl Workspace {
             files: Vec::new(),
             active: None,
             branch: None,
+            show_settings: false,
             focus,
             _scan: Task::ready(()),
+            _settings: cx.observe_global::<Settings>(|_, cx| cx.notify()),
         };
         this.load_root(window, cx);
         if let Some(path) = initial_file {
@@ -151,6 +157,17 @@ impl Workspace {
         let Some(file) = self.files.get(ix) else { return };
         file.editor.focus_handle(cx).focus(window, cx);
         self.active = Some(ix);
+        self.show_settings = false;
+        cx.notify();
+    }
+
+    fn toggle_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        if !self.show_settings {
+            if let Some(ix) = self.active {
+                self.activate(ix, window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -358,6 +375,9 @@ impl Workspace {
     }
 
     fn render_editor_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.show_settings {
+            return self.render_settings(cx).into_any_element();
+        }
         let Some(active) = self.active else {
             return self.render_empty(cx).into_any_element();
         };
@@ -382,17 +402,7 @@ impl Workspace {
     /// Idle screen: the reticle around the wordmark, shortcuts below.
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let keycap = |key: &'static str| {
-            div()
-                .w(px(32.))
-                .flex()
-                .justify_center()
-                .rounded(px(2.))
-                .border_1()
-                .border_color(theme.ring.opacity(0.35))
-                .text_color(theme.foreground)
-                .child(key)
-        };
+        let keycap = |key: &'static str| hud::keycap(key, theme.ring.opacity(0.35), theme.foreground);
         let shortcut = |key: &'static str, label: &'static str| {
             h_flex()
                 .gap_3()
@@ -424,9 +434,104 @@ impl Workspace {
                     .text_xs()
                     .child(shortcut("⌘O", "Open folder"))
                     .child(shortcut("⌘S", "Save"))
-                    .child(shortcut("⌘W", "Close tab")),
+                    .child(shortcut("⌘W", "Close tab"))
+                    .child(shortcut("⌘,", "Settings")),
             )
             .child(hud::brackets(theme.ring.opacity(0.45)))
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = cx.global::<Settings>().clone();
+        let theme = cx.theme();
+        let (muted, ring, fg, border) = (theme.muted_foreground, theme.ring, theme.foreground, theme.border);
+        let section = |title: &'static str, body: AnyElement| {
+            v_flex()
+                .gap_3()
+                .pb_6()
+                .border_b_1()
+                .border_color(border)
+                .child(hud::label(title, muted))
+                .child(body)
+        };
+
+        let themes = h_flex().gap_2().children(settings::THEMES.iter().enumerate().map(|(ix, name)| {
+            let selected = settings.theme == *name;
+            Button::new(("theme", ix))
+                .label(*name)
+                .small()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .on_click(move |_, _, cx| Settings::update(cx, |s| s.theme = name.to_string()))
+        }));
+
+        let font = h_flex()
+            .gap_3()
+            .child(
+                Button::new("font-smaller")
+                    .label("-")
+                    .small()
+                    .outline()
+                    .on_click(|_, _, cx| Settings::update(cx, |s| s.font_size -= 1.0)),
+            )
+            .child(div().w(px(40.)).flex().justify_center().text_color(fg).child(format!("{}", settings.font_size)))
+            .child(
+                Button::new("font-bigger")
+                    .label("+")
+                    .small()
+                    .outline()
+                    .on_click(|_, _, cx| Settings::update(cx, |s| s.font_size += 1.0)),
+            );
+
+        let status = if crate::update::available() {
+            "Checks GitHub Releases at launch, on wake and every 10 minutes. New versions run on next launch."
+        } else {
+            "This build cannot update itself (dev build or unsigned). Installed releases can."
+        };
+        let updates = v_flex()
+            .gap_2()
+            .child(
+                Switch::new("auto-update")
+                    .checked(settings.auto_update)
+                    .label("Install updates automatically")
+                    .on_click(|checked, _, cx| Settings::update(cx, |s| s.auto_update = *checked)),
+            )
+            .child(div().text_xs().text_color(muted).child(format!("v{} · {status}", env!("CARGO_PKG_VERSION"))));
+
+        let shortcuts = v_flex().gap_2().children(SHORTCUTS.iter().map(|(key, action)| {
+            h_flex()
+                .gap_3()
+                .text_xs()
+                .child(div().w(px(72.)).child(hud::keycap(key, ring.opacity(0.35), fg)))
+                .child(hud::label(action, muted))
+        }));
+
+        div()
+            .relative()
+            .size_full()
+            .child(
+                v_flex()
+                    .id("settings")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .px_10()
+                    .py_8()
+                    .child(
+                        v_flex()
+                            .max_w(px(640.))
+                            .gap_6()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(hud::label("Settings", ring))
+                                    .child(hud::label("⌘, to close", muted)),
+                            )
+                            .child(section("Theme", themes.into_any_element()))
+                            .child(section("Font size", font.into_any_element()))
+                            .child(section("Updates", updates.into_any_element()))
+                            .child(section("Keyboard shortcuts", shortcuts.into_any_element())),
+                    ),
+            )
+            .child(hud::brackets(ring.opacity(0.45)))
     }
 
     /// Telemetry strip: system light, branch and path on the left; encoding and language on the right.
@@ -456,6 +561,7 @@ impl Workspace {
             .right(
                 h_flex()
                     .gap_5()
+                    .child(readout("Ver", env!("CARGO_PKG_VERSION").to_string()))
                     .when_some(file, |this, file| {
                         this.child(hud::label("Utf-8", muted))
                             .child(readout("Lang", files::language_for(&file.path).to_uppercase()))
@@ -475,13 +581,17 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::close_active))
             .on_action(cx.listener(Self::open_folder))
+            .on_action(cx.listener(Self::toggle_settings))
             .child(self.render_title_bar(cx))
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h_0().child(if cx.global::<Settings>().show_sidebar {
                     h_resizable("workspace-split")
                         .child(resizable_panel().size(px(260.)).child(self.render_sidebar(cx)))
-                        .child(self.render_editor_area(cx)),
-                ),
+                        .child(self.render_editor_area(cx))
+                        .into_any_element()
+                } else {
+                    self.render_editor_area(cx)
+                }),
             )
             .child(self.render_status_bar(cx))
     }

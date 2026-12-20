@@ -36,7 +36,7 @@ jobs:
           brew install minisign
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/devspace.key"
           for f in target/release/bundle/Devspace-macos-*.tar.gz; do
-            minisign -S -s "$RUNNER_TEMP/devspace.key" -m "$f"
+            minisign -S -s "$RUNNER_TEMP/devspace.key" -x "$f.minisig" -m "$f" < /dev/null
           done
           rm "$RUNNER_TEMP/devspace.key"
 

@@ -24,6 +24,20 @@ pub fn label(text: impl AsRef<str>, color: Hsla) -> Div {
     div().text_xs().text_color(color).child(text.as_ref().to_uppercase())
 }
 
+/// A keycap for a shortcut like `⌘S` or `⌘K ⌘T`.
+pub fn keycap(key: &'static str, line: Hsla, fg: Hsla) -> Div {
+    div()
+        .min_w(px(32.))
+        .px_1()
+        .flex()
+        .justify_center()
+        .rounded(px(2.))
+        .border_1()
+        .border_color(line)
+        .text_color(fg)
+        .child(key)
+}
+
 /// A small filled status light.
 pub fn light(color: Hsla) -> Div {
     div().size(px(6.)).rounded_full().bg(color)

@@ -13,6 +13,7 @@ gpui-kit = { version = "1", features = [
 # .gitignore-aware directory walking for the file tree.
 ignore = "0.4"
 anyhow = "1"
+serde = { version = "1", features = ["derive"] }
 
 # Auto-update (src/update.rs). HTTP and unpacking use macOS's own curl and tar,
 # so no TLS or compression crates get compiled.
