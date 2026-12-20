@@ -18,6 +18,8 @@ serde = { version = "1", features = ["derive"] }
 # Built-in terminal (src/terminal.rs): PTY + VT parsing. smol is already in the tree via gpui-kit.
 alacritty_terminal = "0.26"
 smol = "2"
+# Watches the open folder so the file tree follows changes (already built for gpui-component)
+notify = "9"
 
 # Auto-update (src/update.rs). HTTP and unpacking use macOS's own curl and tar,
 # so no TLS or compression crates get compiled.

@@ -1,7 +1,11 @@
 //! One `Workspace` entity per window: the folder, its file tree, the open files and the editor area.
 //! Rule: render never touches the disk. Reads, writes and the tree scan run on background threads.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use notify::Watcher;
 
 use gpui_kit::component::{
     ActiveTheme, Sizable, TitleBar,
@@ -58,6 +62,7 @@ pub struct Workspace {
     palette: Option<Palette>,
     focus: FocusHandle,
     _scan: Task<()>,
+    _watch: Option<(notify::RecommendedWatcher, Task<()>)>,
     _settings: Subscription,
     _terminal_events: Option<Subscription>,
 }
@@ -79,6 +84,7 @@ impl Workspace {
             palette: None,
             focus,
             _scan: Task::ready(()),
+            _watch: None,
             _settings: cx.observe_global::<Settings>(|_, cx| cx.notify()),
             _terminal_events: None,
         };
@@ -91,6 +97,46 @@ impl Workspace {
 
     fn load_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(&files::file_name(&self.root));
+        self.watch_root(cx);
+        self.rescan(cx);
+        cx.notify();
+    }
+
+    /// Watches the folder (FSEvents) and rescans after changes settle for 200 ms, so a
+    /// checkout or a generator touching many files costs one rescan.
+    fn watch_root(&mut self, cx: &mut Context<Self>) {
+        self._watch = None;
+        let root = self.root.clone();
+        let (gitignore, _) = ignore::gitignore::Gitignore::new(root.join(".gitignore"));
+        let (tx, rx) = smol::channel::unbounded::<()>();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let Ok(event) = event else { return };
+            if matches!(event.kind, notify::EventKind::Access(_)) {
+                return;
+            }
+            if event.paths.iter().any(|path| files::affects_tree(&root, &gitignore, path)) {
+                _ = tx.try_send(());
+            }
+        });
+        let Ok(mut watcher) = watcher else { return };
+        if watcher.watch(&self.root, notify::RecursiveMode::Recursive).is_err() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                while rx.try_recv().is_ok() {}
+                if this.update(cx, |this, cx| this.rescan(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self._watch = Some((watcher, task));
+    }
+
+    /// Scans the folder off the UI thread and swaps in the new tree, keeping open folders
+    /// open and the selected row selected.
+    fn rescan(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let tree = self.tree.clone();
         let scan = cx.background_spawn(async move {
@@ -101,14 +147,27 @@ impl Workspace {
         });
         self._scan = cx.spawn(async move |this, cx| {
             let (nodes, index, branch) = scan.await;
-            _ = tree.update(cx, |state, cx| state.set_items(files::to_tree_items(nodes), cx));
+            _ = tree.update(cx, |state, cx| {
+                let mut expanded = HashSet::new();
+                let mut ix = 0;
+                while let Some(entry) = state.entry(ix) {
+                    if entry.is_folder() && entry.is_expanded() {
+                        expanded.insert(entry.item().id.to_string());
+                    }
+                    ix += 1;
+                }
+                let selected = state.selected_item().map(|item| item.id.clone());
+                state.set_items(files::to_tree_items(nodes, &expanded), cx);
+                if let Some(ix) = selected.and_then(|id| state.index_of(&id)) {
+                    state.set_selected_index(Some(ix), cx);
+                }
+            });
             _ = this.update(cx, |this, cx| {
                 this.branch = branch;
                 this.file_index = index;
                 cx.notify();
             });
         });
-        cx.notify();
     }
 
     fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {

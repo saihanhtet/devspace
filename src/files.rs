@@ -1,6 +1,6 @@
 //! Plain file-system helpers: no UI types except the tree item the sidebar draws.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::highlighter::Language;
@@ -14,13 +14,16 @@ pub struct Node {
     children: Vec<Node>,
 }
 
-pub fn to_tree_items(nodes: Vec<Node>) -> Vec<TreeItem> {
+/// `expanded` holds the ids of folders that stay open, so a rescan keeps the tree as it was.
+pub fn to_tree_items(nodes: Vec<Node>, expanded: &HashSet<String>) -> Vec<TreeItem> {
     nodes
         .into_iter()
         .map(|node| {
-            let item = TreeItem::new(node.path.to_string_lossy().to_string(), file_name(&node.path));
+            let id = node.path.to_string_lossy().to_string();
+            let open = expanded.contains(&id);
+            let item = TreeItem::new(id, file_name(&node.path));
             if node.is_dir {
-                item.children(to_tree_items(node.children))
+                item.folder(true).children(to_tree_items(node.children, expanded)).expanded(open)
             } else {
                 item
             }
@@ -36,6 +39,8 @@ pub fn scan_tree(root: &Path) -> Vec<Node> {
 
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
+        // Honour .gitignore in folders that are not git repos too, as the watcher does.
+        .require_git(false)
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
 
@@ -119,4 +124,15 @@ pub fn flatten(nodes: &[Node], out: &mut Vec<PathBuf>) {
             out.push(node.path.clone());
         }
     }
+}
+
+/// Whether a change at `path` can alter the tree or the branch: skips git internals (except
+/// HEAD, which names the branch) and anything the root .gitignore hides, such as build output.
+pub fn affects_tree(root: &Path, ignored: &ignore::gitignore::Gitignore, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else { return false };
+    let mut parts = relative.components();
+    if parts.next().is_some_and(|first| first.as_os_str() == ".git") {
+        return relative == Path::new(".git/HEAD");
+    }
+    !ignored.matched_path_or_any_parents(path, path.is_dir()).is_ignore()
 }
