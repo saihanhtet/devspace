@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, TitleBar,
+    ActiveTheme, Sizable, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, InputEvent, Position, TabSize},
@@ -19,7 +19,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::{CloseTab, OpenFolder, Save, files};
+use crate::{CloseTab, OpenFolder, Save, files, hud};
 
 struct OpenFile {
     path: PathBuf,
@@ -256,16 +256,17 @@ impl Workspace {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
         TitleBar::new().child(
             h_flex()
                 .gap_2()
                 .text_xs()
-                .font_family(cx.theme().mono_font_family.clone())
-                .child(files::file_name(&self.root))
+                .child(hud::label("devspace", theme.ring))
+                .child(div().text_color(theme.border).child("//"))
+                .child(div().text_color(theme.foreground).child(files::file_name(&self.root)))
                 .when_some(self.active_file(), |this, file| {
-                    this.child(div().text_color(muted).child("/"))
-                        .child(div().text_color(muted).child(self.relative_path(file)))
+                    this.child(div().text_color(theme.muted_foreground).child("/"))
+                        .child(div().text_color(theme.muted_foreground).child(self.relative_path(file)))
                 }),
         )
     }
@@ -306,9 +307,28 @@ impl Workspace {
         })
         .text_sm()
         .p_1()
-        .size_full()
-        .bg(cx.theme().sidebar)
+        .flex_1()
         .text_color(cx.theme().sidebar_foreground)
+    }
+
+    /// Sidebar: an `EXPLORER` readout over the tree, framed by corner brackets.
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, ring, sidebar) = (theme.muted_foreground, theme.ring, theme.sidebar);
+        v_flex()
+            .relative()
+            .size_full()
+            .bg(sidebar)
+            .child(
+                h_flex()
+                    .h(px(32.))
+                    .px_3()
+                    .justify_between()
+                    .child(hud::label("Explorer", muted))
+                    .child(hud::label(files::file_name(&self.root), muted.opacity(0.6))),
+            )
+            .child(self.render_tree(cx))
+            .child(hud::brackets(ring.opacity(0.45)))
     }
 
     fn render_tabs(&self, active: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -319,6 +339,7 @@ impl Workspace {
             .children(self.files.iter().enumerate().map(|(ix, file)| {
                 Tab::new()
                     .label(files::file_name(&file.path))
+                    .pl_3()
                     .when(file.dirty, |tab| {
                         tab.prefix(div().ml_2().size(px(8.)).rounded_full().bg(muted))
                     })
@@ -340,7 +361,9 @@ impl Workspace {
         let Some(active) = self.active else {
             return self.render_empty(cx).into_any_element();
         };
+        let ring = cx.theme().ring;
         v_flex()
+            .relative()
             .size_full()
             .min_w_0()
             .child(self.render_tabs(active, cx))
@@ -352,75 +375,92 @@ impl Workspace {
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(cx.theme().mono_font_size),
             )
+            .child(hud::brackets(ring.opacity(0.45)))
             .into_any_element()
     }
 
+    /// Idle screen: the reticle around the wordmark, shortcuts below.
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let mono = theme.mono_font_family.clone();
         let keycap = |key: &'static str| {
             div()
                 .w(px(32.))
                 .flex()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(px(2.))
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
+                .border_color(theme.ring.opacity(0.35))
                 .text_color(theme.foreground)
                 .child(key)
         };
         let shortcut = |key: &'static str, label: &'static str| {
-            h_flex().gap_3().child(keycap(key)).child(label)
+            h_flex()
+                .gap_3()
+                .child(keycap(key))
+                .child(hud::label(label, theme.muted_foreground))
         };
         v_flex()
+            .relative()
             .size_full()
             .items_center()
             .justify_center()
-            .gap_8()
-            .font_family(mono)
-            .child(
-                h_flex()
-                    .text_size(px(28.))
-                    .text_color(theme.foreground)
-                    .child("devspace")
-                    .child(div().ml_1().w(px(3.)).h(px(28.)).bg(theme.ring)),
-            )
+            .gap_10()
+            .child(hud::reticle(
+                theme.ring,
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_size(px(24.)).text_color(theme.foreground).child("DEVSPACE"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(hud::light(theme.ring))
+                            .child(hud::label("System ready", theme.ring)),
+                    ),
+            ))
             .child(
                 v_flex()
                     .gap_2()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
                     .child(shortcut("⌘O", "Open folder"))
                     .child(shortcut("⌘S", "Save"))
                     .child(shortcut("⌘W", "Close tab")),
             )
+            .child(hud::brackets(theme.ring.opacity(0.45)))
     }
 
+    /// Telemetry strip: system light, branch and path on the left; encoding and language on the right.
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let file = self.active_file();
         let theme = cx.theme();
+        let (muted, ring, fg) = (theme.muted_foreground, theme.ring, theme.foreground);
+        let readout = |key: &'static str, value: String| {
+            h_flex()
+                .gap_1p5()
+                .child(hud::label(key, muted))
+                .child(div().text_color(fg).child(value))
+        };
         StatusBar::new()
             .text_xs()
-            .font_family(theme.mono_font_family.clone())
-            .text_color(theme.muted_foreground)
+            .text_color(muted)
             .left(
                 h_flex()
-                    .gap_4()
-                    .when_some(self.branch.clone(), |this, branch| {
-                        this.child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(Icon::new(IconName::GitBranch).xsmall())
-                                .child(branch),
-                        )
-                    })
-                    .child(match file {
+                    .gap_5()
+                    .child(h_flex().gap_2().child(hud::light(ring)).child(hud::label("Sys online", ring)))
+                    .when_some(self.branch.clone(), |this, branch| this.child(readout("Br", branch)))
+                    .child(div().child(match file {
                         Some(file) => self.relative_path(file),
                         None => files::file_name(&self.root),
+                    })),
+            )
+            .right(
+                h_flex()
+                    .gap_5()
+                    .when_some(file, |this, file| {
+                        this.child(hud::label("Utf-8", muted))
+                            .child(readout("Lang", files::language_for(&file.path).to_uppercase()))
                     }),
             )
-            .right(div().child(file.map(|f| files::language_for(&f.path)).unwrap_or_default()))
     }
 }
 
@@ -439,7 +479,7 @@ impl Render for Workspace {
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("workspace-split")
-                        .child(resizable_panel().size(px(260.)).child(self.render_tree(cx)))
+                        .child(resizable_panel().size(px(260.)).child(self.render_sidebar(cx)))
                         .child(self.render_editor_area(cx)),
                 ),
             )

@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod files;
+mod hud;
 mod update;
 mod workspace;
 
@@ -13,16 +14,19 @@ use crate::workspace::Workspace;
 
 actions!(devspace, [OpenFolder, Save, CloseTab, Quit]);
 
-/// Neon Night: near-black indigo chrome, neon only where something is alive
-/// (caret, selection, focus, the active tab) and in the code itself.
+/// Holo HUD (default): blue-black chrome, ice-cyan linework, amber for warnings.
+/// Neon Night ships too, for a theme switcher later.
+const THEME: &str = "Holo HUD";
+
 fn apply_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     let registry = ThemeRegistry::global_mut(cx);
-    if let Err(err) = registry.load_themes_from_str(include_str!("../themes/neon-night.json")) {
-        eprintln!("devspace: theme did not load: {err:#}");
-        return;
+    for json in [include_str!("../themes/holo-hud.json"), include_str!("../themes/neon-night.json")] {
+        if let Err(err) = registry.load_themes_from_str(json) {
+            eprintln!("devspace: theme did not load: {err:#}");
+        }
     }
-    if let Some(config) = ThemeRegistry::global(cx).themes().get("Neon Night").cloned() {
+    if let Some(config) = ThemeRegistry::global(cx).themes().get(THEME).cloned() {
         Theme::update(cx, |theme| theme.apply_config(&config));
     }
 }
