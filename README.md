@@ -58,7 +58,15 @@ Installed builds check GitHub Releases at launch, after the Mac wakes, and every
 
 ### Install the first time
 
-Download `Devspace-macos-aarch64.tar.gz` from the latest release, unpack it and move `Devspace.app` to `/Applications`. Every later version arrives on its own.
+```sh
+curl -fsSL https://github.com/saihanhtet/devspace/releases/latest/download/Devspace-macos-aarch64.tar.gz | tar -xz -C /Applications
+```
+
+Every later version arrives on its own. Installing with `curl` matters: the app is not notarized, and a copy downloaded in a browser gets quarantined, so macOS refuses to open it. If you did use a browser, clear the flag once:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Devspace.app
+```
 
 Or build it locally with the updater on:
 

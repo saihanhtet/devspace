@@ -100,7 +100,17 @@ fn check_and_install(key: &str, asset: &str, bundle: &Path) -> Result<Option<Str
         "200" => {}
         other => anyhow::bail!("GitHub answered {other}"),
     }
-    let release: serde_json::Value = serde_json::from_slice(&fs::read(&body)?)?;
+    // The ETag is saved before anything below can fail. Forget it on failure, or every later
+    // check would answer 304 and this copy would never retry until the next release.
+    let result = update_from(&body, key, asset, bundle, &work);
+    if result.is_err() {
+        _ = fs::remove_file(&etag);
+    }
+    result
+}
+
+fn update_from(body: &Path, key: &str, asset: &str, bundle: &Path, work: &Path) -> Result<Option<String>> {
+    let release: serde_json::Value = serde_json::from_slice(&fs::read(body)?)?;
 
     let tag = release["tag_name"].as_str().context("release has no tag")?;
     let latest = semver::Version::parse(tag.trim_start_matches('v'))?;
