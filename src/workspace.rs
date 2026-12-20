@@ -188,7 +188,8 @@ impl Workspace {
                 return;
             };
             _ = this.update_in(cx, |this, window, cx| {
-                this.root = path;
+                // FSEvents reports resolved paths; the watcher matches them against this.
+                this.root = path.canonicalize().unwrap_or(path);
                 this.load_root(window, cx);
             });
         })
