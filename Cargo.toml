@@ -15,6 +15,10 @@ ignore = "0.4"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 
+# Built-in terminal (src/terminal.rs): PTY + VT parsing. smol is already in the tree via gpui-kit.
+alacritty_terminal = "0.26"
+smol = "2"
+
 # Auto-update (src/update.rs). HTTP and unpacking use macOS's own curl and tar,
 # so no TLS or compression crates get compiled.
 serde_json = "1"

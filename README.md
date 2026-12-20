@@ -15,6 +15,8 @@ The first build compiles about 800 crates and takes a while. Later builds only r
 | ⌘O | Open folder |
 | ⌘S | Save |
 | ⌘W | Close tab |
+| ⌘F | Find in file |
+| ⌃` | Toggle terminal (a real shell in the open folder) |
 | ⌘, | Settings (theme, font size, auto-update) |
 | ⌘K ⌘T | Next theme |
 | ⌘B | Toggle sidebar |

@@ -10,7 +10,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Editor, EditorState, InputEvent, Position, TabSize},
     list::ListItem,
-    resizable::{h_resizable, resizable_panel},
+    resizable::{h_resizable, resizable_panel, v_resizable},
     status_bar::StatusBar,
     tab::{Tab, TabBar},
     tree::{TreeState, tree},
@@ -21,7 +21,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::settings::{self, Settings};
-use crate::{CloseTab, OpenFolder, OpenSettings, SHORTCUTS, Save, files, hud};
+use crate::terminal::{Shell, Terminal, TerminalEvent};
+use crate::{CloseTab, OpenFolder, OpenSettings, SHORTCUTS, Save, ToggleTerminal, files, hud};
 
 struct OpenFile {
     path: PathBuf,
@@ -37,9 +38,12 @@ pub struct Workspace {
     active: Option<usize>,
     branch: Option<String>,
     show_settings: bool,
+    terminal: Option<Entity<Terminal>>,
+    show_terminal: bool,
     focus: FocusHandle,
     _scan: Task<()>,
     _settings: Subscription,
+    _terminal_events: Option<Subscription>,
 }
 
 impl Workspace {
@@ -53,9 +57,12 @@ impl Workspace {
             active: None,
             branch: None,
             show_settings: false,
+            terminal: None,
+            show_terminal: false,
             focus,
             _scan: Task::ready(()),
             _settings: cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            _terminal_events: None,
         };
         this.load_root(window, cx);
         if let Some(path) = initial_file {
@@ -134,6 +141,7 @@ impl Workspace {
                 .indent_guides(true)
                 .tab_size(TabSize { tab_size: 4, hard_tabs: false })
                 .soft_wrap(false)
+                .searchable(true)
                 .default_value(content)
         });
         // Open at the top, with the cursor on the first line.
@@ -159,6 +167,58 @@ impl Workspace {
         self.active = Some(ix);
         self.show_settings = false;
         cx.notify();
+    }
+
+    /// ⌃`: shows the terminal (starting a shell in the folder if none is running) or hides it.
+    fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_terminal {
+            self.show_terminal = false;
+            match self.active {
+                Some(ix) => self.activate(ix, window, cx),
+                None => self.focus.focus(window, cx),
+            }
+            cx.notify();
+            return;
+        }
+        let needs_shell = self.terminal.as_ref().is_none_or(|t| t.read(cx).exited());
+        if needs_shell {
+            match Shell::start(self.root.clone()) {
+                Ok(shell) => {
+                    let terminal = cx.new(|cx| Terminal::new(shell, cx));
+                    self._terminal_events = Some(cx.subscribe(&terminal, |_, _, _: &TerminalEvent, cx| cx.notify()));
+                    self.terminal = Some(terminal);
+                }
+                Err(err) => {
+                    eprintln!("devspace: terminal did not start: {err:#}");
+                    return;
+                }
+            }
+        }
+        self.show_terminal = true;
+        if let Some(terminal) = &self.terminal {
+            terminal.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, ring) = (theme.muted_foreground, theme.ring);
+        v_flex()
+            .relative()
+            .size_full()
+            .child(
+                h_flex()
+                    .h(px(28.))
+                    .px_3()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(hud::label("Terminal", muted))
+                    .child(hud::label(files::file_name(&self.root), muted.opacity(0.6))),
+            )
+            .child(div().flex_1().min_h_0().when_some(self.terminal.clone(), |this, t| this.child(t)))
+            .child(hud::brackets(ring.opacity(0.45)))
     }
 
     fn toggle_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -374,6 +434,17 @@ impl Workspace {
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.activate(*ix, window, cx)))
     }
 
+    /// The editor area, with the terminal panel under it when it is open.
+    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.show_terminal {
+            return self.render_editor_area(cx);
+        }
+        v_resizable("editor-terminal")
+            .child(resizable_panel().child(self.render_editor_area(cx)))
+            .child(resizable_panel().size(px(280.)).child(self.render_terminal_panel(cx)))
+            .into_any_element()
+    }
+
     fn render_editor_area(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.show_settings {
             return self.render_settings(cx).into_any_element();
@@ -582,15 +653,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_active))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::toggle_settings))
+            .on_action(cx.listener(Self::toggle_terminal))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(if cx.global::<Settings>().show_sidebar {
                     h_resizable("workspace-split")
                         .child(resizable_panel().size(px(260.)).child(self.render_sidebar(cx)))
-                        .child(self.render_editor_area(cx))
+                        .child(self.render_main(cx))
                         .into_any_element()
                 } else {
-                    self.render_editor_area(cx)
+                    self.render_main(cx)
                 }),
             )
             .child(self.render_status_bar(cx))

@@ -3,6 +3,7 @@ extern crate gpui_kit as gpui;
 mod files;
 mod hud;
 mod settings;
+mod terminal;
 mod update;
 mod workspace;
 
@@ -27,14 +28,17 @@ actions!(
         FontBigger,
         FontSmaller,
         FontReset,
+        ToggleTerminal,
     ]
 );
 
 /// Every shortcut, in the order the Settings page lists them.
-pub const SHORTCUTS: [(&str, &str); 10] = [
+pub const SHORTCUTS: [(&str, &str); 12] = [
     ("⌘O", "Open folder"),
     ("⌘S", "Save"),
     ("⌘W", "Close tab"),
+    ("⌘F", "Find in file"),
+    ("⌃`", "Toggle terminal"),
     ("⌘,", "Settings"),
     ("⌘K ⌘T", "Next theme"),
     ("⌘B", "Toggle sidebar"),
@@ -89,6 +93,7 @@ fn main() {
                 KeyBinding::new("cmd-=", FontBigger, None),
                 KeyBinding::new("cmd--", FontSmaller, None),
                 KeyBinding::new("cmd-0", FontReset, None),
+                KeyBinding::new("ctrl-`", ToggleTerminal, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_action(|_: &NextTheme, cx| Settings::update(cx, |s| s.theme = s.next_theme()));
