@@ -109,3 +109,14 @@ pub fn git_branch(root: &Path) -> Option<String> {
         None => head.chars().take(7).collect(),
     })
 }
+
+/// Every file in the scanned tree, in tree order, for quick open.
+pub fn flatten(nodes: &[Node], out: &mut Vec<PathBuf>) {
+    for node in nodes {
+        if node.is_dir {
+            flatten(&node.children, out);
+        } else {
+            out.push(node.path.clone());
+        }
+    }
+}

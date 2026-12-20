@@ -12,6 +12,8 @@ The first build compiles about 800 crates and takes a while. Later builds only r
 
 | Key | Action |
 |---|---|
+| ⌘P | Go to file |
+| ⌘⇧P | Command palette |
 | ⌘O | Open folder |
 | ⌘S | Save |
 | ⌘W | Close tab |

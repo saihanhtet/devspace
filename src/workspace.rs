@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::{
     ActiveTheme, Sizable, TitleBar,
+    command::{Command, CommandItem, CommandState},
     switch::Switch,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -22,7 +23,20 @@ use gpui_kit::*;
 
 use crate::settings::{self, Settings};
 use crate::terminal::{Shell, Terminal, TerminalEvent};
-use crate::{CloseTab, OpenFolder, OpenSettings, SHORTCUTS, Save, ToggleTerminal, files, hud};
+use crate::{
+    CloseTab, CommandPalette, OpenFolder, OpenSettings, QuickOpen, Save, ToggleTerminal, commands, files, hud,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum PaletteKind {
+    Files,
+    Commands,
+}
+
+struct Palette {
+    kind: PaletteKind,
+    state: Entity<CommandState>,
+}
 
 struct OpenFile {
     path: PathBuf,
@@ -40,6 +54,8 @@ pub struct Workspace {
     show_settings: bool,
     terminal: Option<Entity<Terminal>>,
     show_terminal: bool,
+    file_index: Vec<PathBuf>,
+    palette: Option<Palette>,
     focus: FocusHandle,
     _scan: Task<()>,
     _settings: Subscription,
@@ -59,6 +75,8 @@ impl Workspace {
             show_settings: false,
             terminal: None,
             show_terminal: false,
+            file_index: Vec::new(),
+            palette: None,
             focus,
             _scan: Task::ready(()),
             _settings: cx.observe_global::<Settings>(|_, cx| cx.notify()),
@@ -75,12 +93,18 @@ impl Workspace {
         window.set_window_title(&files::file_name(&self.root));
         let root = self.root.clone();
         let tree = self.tree.clone();
-        let scan = cx.background_spawn(async move { (files::scan_tree(&root), files::git_branch(&root)) });
+        let scan = cx.background_spawn(async move {
+            let nodes = files::scan_tree(&root);
+            let mut index = Vec::new();
+            files::flatten(&nodes, &mut index);
+            (nodes, index, files::git_branch(&root))
+        });
         self._scan = cx.spawn(async move |this, cx| {
-            let (nodes, branch) = scan.await;
+            let (nodes, index, branch) = scan.await;
             _ = tree.update(cx, |state, cx| state.set_items(files::to_tree_items(nodes), cx));
             _ = this.update(cx, |this, cx| {
                 this.branch = branch;
+                this.file_index = index;
                 cx.notify();
             });
         });
@@ -219,6 +243,80 @@ impl Workspace {
             )
             .child(div().flex_1().min_h_0().when_some(self.terminal.clone(), |this, t| this.child(t)))
             .child(hud::brackets(ring.opacity(0.45)))
+    }
+
+    fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteKind::Files, window, cx);
+    }
+
+    fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteKind::Commands, window, cx);
+    }
+
+    fn open_palette(&mut self, kind: PaletteKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|p| p.kind == kind) {
+            self.close_palette(window, cx);
+            return;
+        }
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        state.focus_handle(cx).focus(window, cx);
+        self.palette = Some(Palette { kind, state });
+        cx.notify();
+    }
+
+    /// Closes the palette. Focus goes back to the editor unless the chosen command moved it.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else { return };
+        if palette.state.focus_handle(cx).contains_focused(window, cx) {
+            match self.active {
+                Some(ix) if !self.show_settings => self.activate(ix, window, cx),
+                _ => self.focus.focus(window, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_palette(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let on_cancel = {
+            let view = view.clone();
+            // Runs while the palette's state is still borrowed, so closing (which reads that
+            // state) waits until the current update finishes.
+            move |window: &mut Window, cx: &mut App| {
+                let view = view.clone();
+                window.defer(cx, move |window, cx| {
+                    _ = view.update(cx, |this, cx| this.close_palette(window, cx));
+                });
+            }
+        };
+        let command = Command::new(&palette.state).on_cancel(on_cancel).max_h(px(420.));
+        match palette.kind {
+            PaletteKind::Files => command
+                .placeholder("Go to file")
+                .items(self.file_index.iter().map(|path| {
+                    let relative = path.strip_prefix(&self.root).unwrap_or(path);
+                    CommandItem::new()
+                        .label(relative.to_string_lossy().to_string())
+                        .keywords([files::file_name(path)])
+                }))
+                .on_confirm(move |ix, window, cx| {
+                    _ = view.update(cx, |this, cx| {
+                        let path = this.file_index.get(ix.row).cloned();
+                        this.close_palette(window, cx);
+                        if let Some(path) = path {
+                            this.open_file(path, window, cx);
+                        }
+                    });
+                }),
+            PaletteKind::Commands => command
+                .placeholder("Run a command")
+                .items(commands().into_iter().filter_map(|(name, key, action)| {
+                    Some(CommandItem::new().label(name).keywords([key]).action(action?))
+                }))
+                .on_confirm(move |_, window, cx| {
+                    _ = view.update(cx, |this, cx| this.close_palette(window, cx));
+                }),
+        }
     }
 
     fn toggle_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -568,7 +666,7 @@ impl Workspace {
             )
             .child(div().text_xs().text_color(muted).child(format!("v{} · {status}", env!("CARGO_PKG_VERSION"))));
 
-        let shortcuts = v_flex().gap_2().children(SHORTCUTS.iter().map(|(key, action)| {
+        let shortcuts = v_flex().gap_2().children(commands().into_iter().map(|(action, key, _)| {
             h_flex()
                 .gap_3()
                 .text_xs()
@@ -645,6 +743,7 @@ impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("workspace")
+            .relative()
             .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
@@ -654,6 +753,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(Self::toggle_settings))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::command_palette))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(if cx.global::<Settings>().show_sidebar {
@@ -666,5 +767,38 @@ impl Render for Workspace {
                 }),
             )
             .child(self.render_status_bar(cx))
+            .when_some(self.palette.as_ref(), |this, palette| {
+                let theme = cx.theme();
+                let (popover, ring) = (theme.popover, theme.ring);
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(64.))
+                                .left_0()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(600.))
+                                        .relative()
+                                        .bg(popover)
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(ring.opacity(0.35))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .child(self.render_palette(palette, cx))
+                                        .child(hud::brackets(ring)),
+                                ),
+                        ),
+                )
+            })
     }
 }

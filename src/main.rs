@@ -29,24 +29,31 @@ actions!(
         FontSmaller,
         FontReset,
         ToggleTerminal,
+        QuickOpen,
+        CommandPalette,
     ]
 );
 
-/// Every shortcut, in the order the Settings page lists them.
-pub const SHORTCUTS: [(&str, &str); 12] = [
-    ("⌘O", "Open folder"),
-    ("⌘S", "Save"),
-    ("⌘W", "Close tab"),
-    ("⌘F", "Find in file"),
-    ("⌃`", "Toggle terminal"),
-    ("⌘,", "Settings"),
-    ("⌘K ⌘T", "Next theme"),
-    ("⌘B", "Toggle sidebar"),
-    ("⌘=", "Bigger font"),
-    ("⌘-", "Smaller font"),
-    ("⌘0", "Reset font"),
-    ("⌘Q", "Quit"),
-];
+/// Every command: its name, shortcut and action. The command palette, the Settings shortcut
+/// list and the README all follow this list. `None` actions are handled inside the editor.
+pub fn commands() -> Vec<(&'static str, &'static str, Option<Box<dyn Action>>)> {
+    vec![
+        ("Go to file", "⌘P", Some(Box::new(QuickOpen))),
+        ("Command palette", "⌘⇧P", Some(Box::new(CommandPalette))),
+        ("Open folder", "⌘O", Some(Box::new(OpenFolder))),
+        ("Save", "⌘S", Some(Box::new(Save))),
+        ("Close tab", "⌘W", Some(Box::new(CloseTab))),
+        ("Find in file", "⌘F", None),
+        ("Toggle terminal", "⌃`", Some(Box::new(ToggleTerminal))),
+        ("Settings", "⌘,", Some(Box::new(OpenSettings))),
+        ("Next theme", "⌘K ⌘T", Some(Box::new(NextTheme))),
+        ("Toggle sidebar", "⌘B", Some(Box::new(ToggleSidebar))),
+        ("Bigger font", "⌘=", Some(Box::new(FontBigger))),
+        ("Smaller font", "⌘-", Some(Box::new(FontSmaller))),
+        ("Reset font", "⌘0", Some(Box::new(FontReset))),
+        ("Quit", "⌘Q", Some(Box::new(Quit))),
+    ]
+}
 
 /// Loads the bundled themes (Holo HUD is the default, Neon Night the alternate), then the
 /// user's settings on top.
@@ -94,6 +101,8 @@ fn main() {
                 KeyBinding::new("cmd--", FontSmaller, None),
                 KeyBinding::new("cmd-0", FontReset, None),
                 KeyBinding::new("ctrl-`", ToggleTerminal, None),
+                KeyBinding::new("cmd-p", QuickOpen, None),
+                KeyBinding::new("cmd-shift-p", CommandPalette, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_action(|_: &NextTheme, cx| Settings::update(cx, |s| s.theme = s.next_theme()));
