@@ -1,0 +1,448 @@
+//! One `Workspace` entity per window: the folder, its file tree, the open files and the editor area.
+//! Rule: render never touches the disk. Reads, writes and the tree scan run on background threads.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::{
+    ActiveTheme, Icon, Sizable, TitleBar,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Editor, EditorState, InputEvent, Position, TabSize},
+    list::ListItem,
+    resizable::{h_resizable, resizable_panel},
+    status_bar::StatusBar,
+    tab::{Tab, TabBar},
+    tree::{TreeState, tree},
+    v_flex,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::{CloseTab, OpenFolder, Save, files};
+
+struct OpenFile {
+    path: PathBuf,
+    editor: Entity<EditorState>,
+    dirty: bool,
+    _changes: Subscription,
+}
+
+pub struct Workspace {
+    root: PathBuf,
+    tree: Entity<TreeState>,
+    files: Vec<OpenFile>,
+    active: Option<usize>,
+    branch: Option<String>,
+    focus: FocusHandle,
+    _scan: Task<()>,
+}
+
+impl Workspace {
+    pub fn new(root: PathBuf, initial_file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            root,
+            tree: cx.new(|cx| TreeState::new(cx)),
+            files: Vec::new(),
+            active: None,
+            branch: None,
+            focus,
+            _scan: Task::ready(()),
+        };
+        this.load_root(window, cx);
+        if let Some(path) = initial_file {
+            this.open_file(path, window, cx);
+        }
+        this
+    }
+
+    fn load_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(&files::file_name(&self.root));
+        let root = self.root.clone();
+        let tree = self.tree.clone();
+        let scan = cx.background_spawn(async move { (files::scan_tree(&root), files::git_branch(&root)) });
+        self._scan = cx.spawn(async move |this, cx| {
+            let (nodes, branch) = scan.await;
+            _ = tree.update(cx, |state, cx| state.set_items(files::to_tree_items(nodes), cx));
+            _ = this.update(cx, |this, cx| {
+                this.branch = branch;
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = paths
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .flatten()
+                .and_then(|paths| paths.into_iter().next())
+            else {
+                return;
+            };
+            _ = this.update_in(cx, |this, window, cx| {
+                this.root = path;
+                this.load_root(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.files.iter().position(|f| f.path == path) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let read_path = path.clone();
+        let read = cx.background_spawn(async move { std::fs::read_to_string(&read_path) });
+        cx.spawn_in(window, async move |this, cx| {
+            // Binary and non-UTF-8 files fail here and stay closed for now.
+            let Ok(content) = read.await else { return };
+            _ = this.update_in(cx, |this, window, cx| this.add_file(path, content, window, cx));
+        })
+        .detach();
+    }
+
+    fn add_file(&mut self, path: PathBuf, content: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Two quick clicks can race two reads of one file.
+        if let Some(ix) = self.files.iter().position(|f| f.path == path) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let language = files::language_for(&path);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .indent_guides(true)
+                .tab_size(TabSize { tab_size: 4, hard_tabs: false })
+                .soft_wrap(false)
+                .default_value(content)
+        });
+        // Open at the top, with the cursor on the first line.
+        editor.update(cx, |state, cx| state.set_cursor_position(Position::new(0, 0), window, cx));
+        let changes = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            if let Some(file) = this.files.iter_mut().find(|f| f.editor == editor) {
+                if !file.dirty {
+                    file.dirty = true;
+                    cx.notify();
+                }
+            }
+        });
+        self.files.push(OpenFile { path, editor, dirty: false, _changes: changes });
+        self.activate(self.files.len() - 1, window, cx);
+    }
+
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.files.get(ix) else { return };
+        file.editor.focus_handle(cx).focus(window, cx);
+        self.active = Some(ix);
+        cx.notify();
+    }
+
+    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active {
+            self.write_file(ix, cx).detach_and_log_err(cx);
+        }
+    }
+
+    /// Writes the buffer on a background thread. The file turns clean only if nothing was
+    /// typed while it was being written.
+    fn write_file(&mut self, ix: usize, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
+        let file = &self.files[ix];
+        let text = file.editor.read(cx).value().to_string();
+        let path = file.path.clone();
+        let editor = file.editor.clone();
+        let write = cx.background_spawn(async move { std::fs::write(&path, &text).map(|_| text) });
+        cx.spawn(async move |this, cx| {
+            let saved = write.await?;
+            this.update(cx, |this, cx| {
+                let unchanged = editor.read(cx).value().as_ref() == saved.as_str();
+                if let Some(file) = this.files.iter_mut().find(|f| f.editor == editor) {
+                    file.dirty = !unchanged;
+                    cx.notify();
+                }
+            })?;
+            Ok(())
+        })
+    }
+
+    fn close_active(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active {
+            self.close(ix, window, cx);
+        }
+    }
+
+    fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.files.get(ix) else { return };
+        if !file.dirty {
+            self.remove(ix, window, cx);
+            return;
+        }
+        let message = format!("Save changes to {}?", files::file_name(&file.path));
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("Your changes are lost if you don't save them."),
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        let editor = file.editor.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = answer.await else { return };
+            if choice == 0 {
+                let Ok(write) = this.update(cx, |this, cx| {
+                    this.files.iter().position(|f| f.editor == editor).map(|ix| this.write_file(ix, cx))
+                }) else {
+                    return;
+                };
+                // Keep the tab when the write fails, so nothing is lost.
+                if let Some(write) = write {
+                    if write.await.is_err() {
+                        return;
+                    }
+                }
+            }
+            if choice <= 1 {
+                _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(ix) = this.files.iter().position(|f| f.editor == editor) {
+                        this.remove(ix, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.files.remove(ix);
+        self.active = match self.active {
+            _ if self.files.is_empty() => None,
+            Some(active) if active > ix => Some(active - 1),
+            Some(active) if active == ix => Some(ix.min(self.files.len() - 1)),
+            other => other,
+        };
+        match self.active {
+            Some(active) => self.activate(active, window, cx),
+            None => self.focus.focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn active_file(&self) -> Option<&OpenFile> {
+        self.active.and_then(|ix| self.files.get(ix))
+    }
+
+    fn relative_path(&self, file: &OpenFile) -> String {
+        file.path
+            .strip_prefix(&self.root)
+            .unwrap_or(&file.path)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        TitleBar::new().child(
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(files::file_name(&self.root))
+                .when_some(self.active_file(), |this, file| {
+                    this.child(div().text_color(muted).child("/"))
+                        .child(div().text_color(muted).child(self.relative_path(file)))
+                }),
+        )
+    }
+
+    fn render_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        tree(&self.tree, move |ix, entry, _selected, _window, cx| {
+            view.update(cx, |_, cx| {
+                let item = entry.item();
+                let icon = if !entry.is_folder() {
+                    IconName::File
+                } else if entry.is_expanded() {
+                    IconName::FolderOpen
+                } else {
+                    IconName::Folder
+                };
+                ListItem::new(ix)
+                    .w_full()
+                    .h(px(24.))
+                    .rounded(cx.theme().radius)
+                    .px_2()
+                    .pl(px(12.) * entry.depth() + px(8.))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_color(cx.theme().muted_foreground).child(icon))
+                            .child(item.label.clone()),
+                    )
+                    .on_click(cx.listener({
+                        let item = item.clone();
+                        move |this, _, window, cx| {
+                            if !item.is_folder() {
+                                this.open_file(PathBuf::from(item.id.as_str()), window, cx);
+                            }
+                        }
+                    }))
+            })
+        })
+        .text_sm()
+        .p_1()
+        .size_full()
+        .bg(cx.theme().sidebar)
+        .text_color(cx.theme().sidebar_foreground)
+    }
+
+    fn render_tabs(&self, active: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        TabBar::new("open-files")
+            .underline()
+            .selected_index(active)
+            .children(self.files.iter().enumerate().map(|(ix, file)| {
+                Tab::new()
+                    .label(files::file_name(&file.path))
+                    .when(file.dirty, |tab| {
+                        tab.prefix(div().ml_2().size(px(8.)).rounded_full().bg(muted))
+                    })
+                    .suffix(
+                        Button::new(("close-tab", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close(ix, window, cx);
+                            })),
+                    )
+            }))
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.activate(*ix, window, cx)))
+    }
+
+    fn render_editor_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(active) = self.active else {
+            return self.render_empty(cx).into_any_element();
+        };
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(self.render_tabs(active, cx))
+            .child(
+                Editor::new(&self.files[active].editor)
+                    .bordered(false)
+                    .p_0()
+                    .flex_1()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size),
+            )
+            .into_any_element()
+    }
+
+    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mono = theme.mono_font_family.clone();
+        let keycap = |key: &'static str| {
+            div()
+                .w(px(32.))
+                .flex()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .text_color(theme.foreground)
+                .child(key)
+        };
+        let shortcut = |key: &'static str, label: &'static str| {
+            h_flex().gap_3().child(keycap(key)).child(label)
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_8()
+            .font_family(mono)
+            .child(
+                h_flex()
+                    .text_size(px(28.))
+                    .text_color(theme.foreground)
+                    .child("devspace")
+                    .child(div().ml_1().w(px(3.)).h(px(28.)).bg(theme.ring)),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(shortcut("⌘O", "Open folder"))
+                    .child(shortcut("⌘S", "Save"))
+                    .child(shortcut("⌘W", "Close tab")),
+            )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let file = self.active_file();
+        let theme = cx.theme();
+        StatusBar::new()
+            .text_xs()
+            .font_family(theme.mono_font_family.clone())
+            .text_color(theme.muted_foreground)
+            .left(
+                h_flex()
+                    .gap_4()
+                    .when_some(self.branch.clone(), |this, branch| {
+                        this.child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(Icon::new(IconName::GitBranch).xsmall())
+                                .child(branch),
+                        )
+                    })
+                    .child(match file {
+                        Some(file) => self.relative_path(file),
+                        None => files::file_name(&self.root),
+                    }),
+            )
+            .right(div().child(file.map(|f| files::language_for(&f.path)).unwrap_or_default()))
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("workspace")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::close_active))
+            .on_action(cx.listener(Self::open_folder))
+            .child(self.render_title_bar(cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("workspace-split")
+                        .child(resizable_panel().size(px(260.)).child(self.render_tree(cx)))
+                        .child(self.render_editor_area(cx)),
+                ),
+            )
+            .child(self.render_status_bar(cx))
+    }
+}

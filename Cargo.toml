@@ -1,0 +1,30 @@
+[package]
+name = "devspace"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# GPUI + GPUI Component + bundled icons, one dependency. Only the grammars used: each one is a big C build.
+gpui-kit = { version = "1", features = [
+    "tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-javascript",
+    "tree-sitter-python", "tree-sitter-go", "tree-sitter-bash", "tree-sitter-toml", "tree-sitter-yaml",
+    "tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-html", "tree-sitter-css",
+] }
+# .gitignore-aware directory walking for the file tree.
+ignore = "0.4"
+anyhow = "1"
+
+# Auto-update (src/update.rs). HTTP and unpacking use macOS's own curl and tar,
+# so no TLS or compression crates get compiled.
+serde_json = "1"
+semver = "1"
+minisign-verify = "0.2"
+
+# Dependencies (GPUI, tree-sitter) optimized in dev so the debug build stays smooth.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,3 @@
+# 8 GB RAM: 4 compiler jobs keep peak memory down and avoid swapping.
+[build]
+jobs = 4

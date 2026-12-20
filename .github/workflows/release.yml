@@ -1,0 +1,49 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching Cargo.toml's version) to publish a build.
+# Running apps pick it up within about 10 minutes and run it on their next launch.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15
+    env:
+      DEVSPACE_UPDATE_REPO: ${{ github.repository }}
+      DEVSPACE_UPDATE_PUBKEY: ${{ vars.DEVSPACE_UPDATE_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          test -n "$DEVSPACE_UPDATE_PUBKEY" || { echo "set the DEVSPACE_UPDATE_PUBKEY repository variable"; exit 1; }
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build bundle
+        run: script/bundle-macos.sh
+
+      - name: Sign update
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          brew install minisign
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/devspace.key"
+          for f in target/release/bundle/Devspace-macos-*.tar.gz; do
+            minisign -S -s "$RUNNER_TEMP/devspace.key" -m "$f"
+          done
+          rm "$RUNNER_TEMP/devspace.key"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --generate-notes \
+            target/release/bundle/Devspace-macos-*.tar.gz \
+            target/release/bundle/Devspace-macos-*.tar.gz.minisig
